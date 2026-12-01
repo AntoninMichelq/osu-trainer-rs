@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = ["crates/osu-trainer-core", "crates/osu-trainer-audio", "crates/osu-trainer-memory", "crates/osu-trainer-cli", "crates/osu-trainer-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+authors = ["4nto"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"

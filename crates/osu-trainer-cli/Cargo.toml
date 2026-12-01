@@ -1,0 +1,17 @@
+[package]
+name = "osu-trainer-cli"
+description = "Outil en ligne de commande pour tester osu-trainer-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "osu-trainer-cli"
+path = "src/main.rs"
+
+[dependencies]
+osu-trainer-core = { path = "../osu-trainer-core" }
+osu-trainer-audio = { path = "../osu-trainer-audio" }
+osu-trainer-memory = { path = "../osu-trainer-memory" }
+clap = { version = "4", features = ["derive"] }
+anyhow = "1"

@@ -1,0 +1,10 @@
+[package]
+name = "osu-trainer-core"
+description = "Lecture, modification et écriture de beatmaps osu! (.osu) pour osu-trainer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror = "2"
+rosu-pp = "4"

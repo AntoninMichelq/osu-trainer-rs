@@ -1,0 +1,15 @@
+[package]
+name = "osu-trainer-audio"
+description = "Changement de vitesse de l'audio (avec ou sans pitch) et export mp3 pour osu-trainer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+symphonia = { version = "0.5", default-features = false, features = ["mp3", "ogg", "vorbis", "wav", "pcm", "flac"] }
+rubato = "0.15"
+mp3lame-encoder = "0.3"
+thiserror = "2"
+signalsmith-stretch = "0.1"
+
+[dev-dependencies]
