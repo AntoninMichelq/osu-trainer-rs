@@ -41,7 +41,10 @@ pub fn decode_file(path: &Path) -> Result<Audio, AudioError> {
 
     let mut sample_rate = track.codec_params.sample_rate.unwrap_or(44_100);
     let mut src_channels = 0usize;
-    let mut out: Vec<f32> = Vec::new();
+    // Reserve the whole song up front when the length is known, so the buffer
+    // doesn't double (and briefly need 2x the memory) while growing.
+    let expected = track.codec_params.n_frames.unwrap_or(0) as usize * track.codec_params.channels.map_or(2, |c| c.count().min(2));
+    let mut out: Vec<f32> = Vec::with_capacity(expected.min(1 << 28));
     let mut buf: Option<SampleBuffer<f32>> = None;
 
     loop {

@@ -72,7 +72,9 @@ pub struct ConvertOptions {
 pub fn convert_file(input: &Path, output: &Path, opts: &ConvertOptions) -> Result<(), AudioError> {
     let audio = decode_file(input)?;
     let changed = audio.change_speed(opts.rate, opts.change_pitch)?;
+    drop(audio); // free the original samples before encoding
     let mp3 = encode_mp3(&changed, opts.quality)?;
+    drop(changed);
     // Écrit dans un fichier temporaire puis renomme, pour ne jamais laisser un mp3 à moitié écrit.
     let tmp = output.with_extension("mp3.part");
     std::fs::write(&tmp, mp3)?;

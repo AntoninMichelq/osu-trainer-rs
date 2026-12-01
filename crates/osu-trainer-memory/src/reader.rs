@@ -118,20 +118,30 @@ impl<M: ProcessMemory> OsuReader<M> {
         let base = Pattern::parse(BASE_SIGNATURE).unwrap();
         let status = Pattern::parse(STATUS_SIGNATURE).unwrap();
         let mut regions = self.mem.regions();
-        regions.sort_by_key(|r| !r.executable); // code exécutable en premier
-        for r in regions {
-            if self.base.is_some() && self.status.is_some() {
-                break;
-            }
-            let mut buf = vec![0u8; r.size];
-            if !self.mem.read(r.start, &mut buf) {
-                continue;
-            }
-            if self.base.is_none() {
-                self.base = base.find(&buf).map(|i| r.start + i as u32);
-            }
-            if self.status.is_none() {
-                self.status = status.find(&buf).map(|i| r.start + i as u32);
+        regions.sort_by_key(|r| !r.executable); // JIT code first
+        // Read regions in 4 MB blocks with one reused buffer, instead of
+        // allocating a buffer as big as each region (up to 64 MB).
+        const BLOCK: usize = 4 << 20;
+        let overlap = base.len().max(status.len()) - 1;
+        let mut buf = vec![0u8; BLOCK + overlap];
+        'regions: for r in regions {
+            let mut offset = 0usize;
+            while offset < r.size {
+                if self.base.is_some() && self.status.is_some() {
+                    break 'regions;
+                }
+                let len = (BLOCK + overlap).min(r.size - offset);
+                let start = r.start + offset as u32;
+                if self.mem.read(start, &mut buf[..len]) {
+                    let hay = &buf[..len];
+                    if self.base.is_none() {
+                        self.base = base.find(hay).map(|i| start + i as u32);
+                    }
+                    if self.status.is_none() {
+                        self.status = status.find(hay).map(|i| start + i as u32);
+                    }
+                }
+                offset += BLOCK;
             }
         }
         self.base.is_some()

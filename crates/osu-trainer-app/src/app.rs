@@ -8,6 +8,7 @@ use std::time::Duration;
 use eframe::egui::{self, Color32, RichText, Ui};
 use osu_trainer_core::StarRating;
 
+use crate::fonts::LazyFonts;
 use crate::settings_file;
 use crate::state::{LoadedMap, Settings, Stat, TrainerState, MAX_RATE, MIN_RATE};
 use crate::workers::{spawn_generate, spawn_osu_watcher, GenerateResult, OsuEvent, StarWorker};
@@ -34,6 +35,8 @@ pub struct TrainerApp {
     bpm_edit: Option<f64>,
     /// Thumbnail texture of the current map, and the map it belongs to.
     thumbnail: Option<(PathBuf, egui::TextureHandle)>,
+    fonts: LazyFonts,
+    ctx: egui::Context,
 }
 
 impl TrainerApp {
@@ -57,6 +60,8 @@ impl TrainerApp {
             show_high_ar_popup: false,
             bpm_edit: None,
             thumbnail: None,
+            fonts: LazyFonts::default(),
+            ctx: cc.egui_ctx.clone(),
         };
         // Un .osu passé en argument (ou glissé sur l'exe) est ouvert directement.
         if let Some(p) = std::env::args_os().nth(1).map(PathBuf::from) {
@@ -68,6 +73,11 @@ impl TrainerApp {
     fn load_map(&mut self, path: PathBuf) {
         match LoadedMap::load(path.clone()) {
             Ok(m) => {
+                let meta: String = ["Artist", "Title", "Version", "Creator"]
+                    .iter()
+                    .filter_map(|k| m.beatmap.get("Metadata", k))
+                    .collect();
+                self.fonts.ensure(&self.ctx, &meta);
                 self.state.set_map(m);
                 self.message = None;
             }
@@ -172,13 +182,15 @@ impl TrainerApp {
     }
 
     fn thumbnail_widget(&mut self, ui: &mut Ui) {
-        let Some(map) = &self.state.map else { return };
+        let Some(map) = &mut self.state.map else { return };
         if self.thumbnail.as_ref().map(|(p, _)| p) != Some(&map.path) {
-            self.thumbnail = map.background.as_ref().map(|(w, h, px)| {
-                let img = egui::ColorImage::from_rgba_unmultiplied([*w, *h], px);
+            // The pixels now live on the GPU: drop our copy.
+            self.thumbnail = map.background.take().map(|(w, h, px)| {
+                let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &px);
                 (map.path.clone(), ui.ctx().load_texture("thumbnail", img, egui::TextureOptions::LINEAR))
             });
         }
+        let Some(map) = &self.state.map else { return };
         let size = egui::vec2(160.0, 90.0);
         let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
         let painter = ui.painter();
@@ -536,23 +548,4 @@ fn setup_style(ctx: &egui::Context) {
         s.spacing.item_spacing = egui::vec2(8.0, 6.0);
     });
 
-    // Titres japonais/chinois/coréens : on ajoute les polices de Windows si elles existent.
-    let mut fonts = egui::FontDefinitions::default();
-    let candidates = [
-        r"C:\Windows\Fonts\YuGothM.ttc",
-        r"C:\Windows\Fonts\msgothic.ttc",
-        r"C:\Windows\Fonts\msyh.ttc",
-        r"C:\Windows\Fonts\malgun.ttf",
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-    ];
-    for (i, path) in candidates.iter().enumerate() {
-        if let Ok(bytes) = std::fs::read(path) {
-            let name = format!("fallback{i}");
-            fonts.font_data.insert(name.clone(), Arc::new(egui::FontData::from_owned(bytes)));
-            for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-                fonts.families.entry(family).or_default().push(name.clone());
-            }
-        }
-    }
-    ctx.set_fonts(fonts);
 }

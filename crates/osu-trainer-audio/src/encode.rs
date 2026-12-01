@@ -30,16 +30,19 @@ pub fn encode_mp3(audio: &Audio, quality: Mp3Quality) -> Result<Vec<u8>, AudioEr
     b.set_to_write_vbr_tag(true).map_err(|e| err(&e))?;
     let mut enc = b.build().map_err(|e| err(&e))?;
 
-    // LAME attend des échantillons entre -1 et 1.
-    let samples: Vec<f32> = audio.samples.iter().map(|s| s.clamp(-1.0, 1.0)).collect();
-    let mut out = Vec::new();
+    // LAME expects samples between -1 and 1. Clamp chunk by chunk into a small
+    // reusable buffer instead of copying the whole song.
+    let mut out = Vec::with_capacity(audio.samples.len() / 4);
+    let mut chunk_buf: Vec<f32> = Vec::new();
     const CHUNK_FRAMES: usize = 1152 * 64;
-    for chunk in samples.chunks(CHUNK_FRAMES * audio.channels) {
-        out.reserve(max_required_buffer_size(chunk.len()));
+    for chunk in audio.samples.chunks(CHUNK_FRAMES * audio.channels) {
+        chunk_buf.clear();
+        chunk_buf.extend(chunk.iter().map(|s| s.clamp(-1.0, 1.0)));
+        out.reserve(max_required_buffer_size(chunk_buf.len()));
         if audio.channels == 1 {
-            enc.encode_to_vec(MonoPcm(chunk), &mut out).map_err(|e| err(&e))?;
+            enc.encode_to_vec(MonoPcm(&chunk_buf[..]), &mut out).map_err(|e| err(&e))?;
         } else {
-            enc.encode_to_vec(InterleavedPcm(chunk), &mut out).map_err(|e| err(&e))?;
+            enc.encode_to_vec(InterleavedPcm(&chunk_buf[..]), &mut out).map_err(|e| err(&e))?;
         }
     }
     out.reserve(7200);

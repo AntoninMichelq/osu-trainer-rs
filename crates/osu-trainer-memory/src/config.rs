@@ -49,8 +49,9 @@ mod tests {
         let dir = Path::new("C:/osu!");
         let t = "# commentaire\nVolumeUniversal = 50\nBeatmapDirectory = Songs\n";
         assert_eq!(songs_folder_from_cfg(t, dir), Some(dir.join("Songs")));
-        let t = "BeatmapDirectory = /mnt/d/Maps\n";
-        assert_eq!(songs_folder_from_cfg(t, dir), Some(PathBuf::from("/mnt/d/Maps")));
+        let abs = if cfg!(windows) { r"D:\Maps" } else { "/mnt/d/Maps" };
+        let t = format!("BeatmapDirectory = {abs}\n");
+        assert_eq!(songs_folder_from_cfg(&t, dir), Some(PathBuf::from(abs)));
         assert_eq!(songs_folder_from_cfg("Foo = 1", dir), None);
     }
 
