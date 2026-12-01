@@ -1,0 +1,52 @@
+name: Release
+
+# Builds osu-trainer.exe and osu-trainer-cli.exe on Windows and publishes a GitHub release.
+# Runs when a version tag (v0.1.0, v0.2.0, ...) is pushed, or by hand from the Actions tab.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Version tag to publish (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --release
+
+      - name: Build
+        run: cargo build --release -p osu-trainer-app -p osu-trainer-cli
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          "TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/osu-trainer.exe, target/release/osu-trainer-cli.exe dist/
+          Compress-Archive -Path dist/osu-trainer.exe, dist/osu-trainer-cli.exe, README.md, LICENSE -DestinationPath "dist/osu-trainer-rs-$tag-windows-x64.zip"
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          name: osu-trainer (Rust) ${{ env.TAG }}
+          body_path: .github/release-notes.md
+          files: |
+            dist/osu-trainer.exe
+            dist/osu-trainer-cli.exe
+            dist/osu-trainer-rs-*.zip
