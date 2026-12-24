@@ -17,13 +17,23 @@ pub use reader::{GameStatus, OsuReader, SelectedMap};
 #[cfg(windows)]
 pub use windows::{find_osu_process, WindowsProcess};
 
+/// Nature d'une zone, de la plus à la moins susceptible de contenir les signatures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RegionKind {
+    /// Code compilé à la volée par .NET : c'est là que sont les méthodes d'osu!.
+    Jit,
+    /// Code des .exe et .dll chargés.
+    Image,
+    /// Le reste (tas, textures, sons...), de loin le plus gros.
+    Data,
+}
+
 /// Une zone de mémoire lisible du processus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Region {
     pub start: u32,
     pub size: usize,
-    /// Contient du code (là où .NET compile les méthodes d'osu!).
-    pub executable: bool,
+    pub kind: RegionKind,
 }
 
 /// Accès en lecture à la mémoire d'un processus. Implémenté pour Windows, et par
@@ -67,6 +77,14 @@ pub trait ReadExt: ProcessMemory {
         }
         let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         String::from_utf16(&units).ok()
+    }
+    /// La chaîne .NET à cette adresse est-elle `expected` ? Une seule lecture.
+    fn dotnet_string_is(&self, string_ptr: u32, expected: &str) -> bool {
+        let units = expected.encode_utf16().count() as u32;
+        let want: Vec<u8> =
+            units.to_le_bytes().into_iter().chain(expected.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        let mut got = vec![0u8; want.len()];
+        string_ptr.checked_add(4).is_some_and(|addr| self.read(addr, &mut got)) && got == want
     }
 }
 

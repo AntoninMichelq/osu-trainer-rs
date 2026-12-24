@@ -9,14 +9,14 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::Memory::{
-    VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+    VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_IMAGE, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
     PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS,
 };
 use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
 };
 
-use crate::{ProcessMemory, Region};
+use crate::{ProcessMemory, Region, RegionKind};
 
 const STILL_ACTIVE: u32 = 259;
 
@@ -33,8 +33,7 @@ pub fn find_osu_process() -> Option<u32> {
         let mut ok = Process32FirstW(snap, &mut entry) != 0;
         while ok {
             let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
-            let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-            if name.eq_ignore_ascii_case("osu!.exe") {
+            if is_osu_exe(&entry.szExeFile[..len]) {
                 found = Some(entry.th32ProcessID);
                 break;
             }
@@ -43,6 +42,12 @@ pub fn find_osu_process() -> Option<u32> {
         CloseHandle(snap);
         found
     }
+}
+
+/// Compare sans allouer : appelé pour chaque processus du PC tant qu'osu! n'est pas lancé.
+fn is_osu_exe(name: &[u16]) -> bool {
+    let lower = |c: u16| u8::try_from(c).map_or(c, |b| b.to_ascii_lowercase().into());
+    name.iter().map(|&c| lower(c)).eq("osu!.exe".encode_utf16())
 }
 
 /// Processus ouvert en lecture.
@@ -109,7 +114,12 @@ impl ProcessMemory for WindowsProcess {
             let exec = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
             // Les zones énormes (> 64 Mo) ne contiennent pas le code d'osu! et rendraient la recherche lente.
             if readable && start + (info.RegionSize as u64) <= 0xFFFF_FFFF && info.RegionSize <= 64 << 20 {
-                out.push(Region { start: start as u32, size: info.RegionSize, executable: info.Protect & exec != 0 });
+                let kind = match (info.Protect & exec != 0, info.Type == MEM_IMAGE) {
+                    (false, _) => RegionKind::Data,
+                    (true, true) => RegionKind::Image,
+                    (true, false) => RegionKind::Jit,
+                };
+                out.push(Region { start: start as u32, size: info.RegionSize, kind });
             }
             addr = start + info.RegionSize as u64;
         }
@@ -127,5 +137,17 @@ impl Drop for WindowsProcess {
         unsafe {
             CloseHandle(self.handle);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nom_du_processus() {
+        let is_osu = |s: &str| is_osu_exe(&s.encode_utf16().collect::<Vec<_>>());
+        assert!(is_osu("osu!.exe") && is_osu("OSU!.EXE"));
+        assert!(!is_osu("osu!.exe2") && !is_osu("osu.exe") && !is_osu(""));
     }
 }
