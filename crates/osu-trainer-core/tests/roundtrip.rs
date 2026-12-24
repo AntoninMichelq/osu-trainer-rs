@@ -149,3 +149,28 @@ fn vieille_map_sans_ar() {
     assert!(text.contains("333,266.6666666666667,4,1,0,100"), "{text}");
     assert!(text.contains("100,100,333,1,0"), "{text}");
 }
+
+/// Fins de ligne, lignes vides et sections vides doivent survivre à la réécriture.
+#[test]
+fn reecriture_identique_cas_limites() {
+    for text in [
+        "osu file format v14",
+        "osu file format v14\r\n",
+        "\r\nosu file format v14\r\n\r\n[General]\r\n[Events]\r\n\r\n\r\n",
+        "osu file format v14\n[Events]\n F,0,1,2,0\n\n",
+    ] {
+        assert_eq!(Beatmap::parse(text).unwrap().to_osu_string(), text);
+    }
+}
+
+#[test]
+fn ajout_de_cle() {
+    let mut m = Beatmap::parse("osu file format v14\n[General]\nMode: 0\n\n[Metadata]\n[Editor]").unwrap();
+    m.set("General", "PreviewTime", "5");
+    m.set("Metadata", "Version", "X");
+    m.set("Difficulty", "CircleSize", "4");
+    assert_eq!(
+        m.to_osu_string(),
+        "osu file format v14\n[General]\nMode: 0\nPreviewTime: 5\n\n[Metadata]\nVersion:X\n[Editor]\n[Difficulty]\nCircleSize:4\n"
+    );
+}

@@ -1,6 +1,7 @@
 //! Modèle « sans perte » d'un fichier `.osu`.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use thiserror::Error;
 
@@ -18,7 +19,41 @@ pub enum ParseError {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Section {
     pub name: String,
-    pub lines: Vec<String>,
+    pub lines: Lines,
+}
+
+/// Lignes d'une section, dans un seul bloc de texte (chaque ligne finit par `\n`).
+///
+/// Une map avec un gros storyboard a des centaines de milliers de lignes : une
+/// `String` par ligne coûterait plus de deux fois la taille du fichier. Cloner ne
+/// copie rien, le texte n'est dupliqué que quand on le modifie.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Lines(Arc<String>);
+
+impl Lines {
+    pub fn iter(&self) -> impl Iterator<Item = &str> + Clone {
+        self.0.split_terminator('\n')
+    }
+
+    fn push(&mut self, line: &str) {
+        let text = Arc::make_mut(&mut self.0);
+        text.push_str(line);
+        text.push('\n');
+    }
+
+    /// Réécrit toutes les lignes : `f` ajoute la nouvelle version de la ligne au texte.
+    pub(crate) fn rewrite(&mut self, mut f: impl FnMut(&str, &mut String)) {
+        let mut text = String::with_capacity(self.0.len());
+        for line in self.iter() {
+            f(line, &mut text);
+            text.push('\n');
+        }
+        self.0 = Arc::new(text);
+    }
+
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        self.0 = Arc::new(self.iter().filter(|l| keep(l)).flat_map(|l| [l, "\n"]).collect());
+    }
 }
 
 /// Mode de jeu (`Mode:` dans `[General]`).
@@ -59,20 +94,17 @@ impl Beatmap {
 
         let mut header = Vec::new();
         let mut sections: Vec<Section> = Vec::new();
-        let mut lines: Vec<&str> = text.split('\n').collect();
-        if trailing_newline {
-            lines.pop();
-        }
-        for raw in lines {
+        // Sans le dernier saut de ligne, qui n'ouvre pas de nouvelle ligne.
+        for raw in text.strip_suffix('\n').unwrap_or(text).split('\n') {
             let line = raw.strip_suffix('\r').unwrap_or(raw);
             let trimmed = line.trim();
             if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() > 2 {
                 sections.push(Section {
                     name: trimmed[1..trimmed.len() - 1].to_string(),
-                    lines: Vec::new(),
+                    lines: Lines::default(),
                 });
             } else if let Some(section) = sections.last_mut() {
-                section.lines.push(line.to_string());
+                section.lines.push(line);
             } else {
                 header.push(line.to_string());
             }
@@ -88,16 +120,38 @@ impl Beatmap {
 
     /// Réécrit le fichier. Sans modification, le texte est identique à l'original.
     pub fn to_osu_string(&self) -> String {
+        self.to_text(|_, _| true)
+    }
+
+    /// Texte de la map sans le storyboard, pour le calcul des étoiles : dans
+    /// `[Events]`, seules les pauses y comptent.
+    pub(crate) fn to_text_without_storyboard(&self) -> String {
+        self.to_text(|section, line| {
+            section != "Events" || matches!(line.split(',').next(), Some("2" | "Break"))
+        })
+    }
+
+    fn to_text(&self, keep: impl Fn(&str, &str) -> bool) -> String {
         let mut out = String::new();
         if self.bom {
             out.push('\u{feff}');
         }
-        let mut all: Vec<String> = self.header.clone();
-        for s in &self.sections {
-            all.push(format!("[{}]", s.name));
-            all.extend(s.lines.iter().cloned());
+        let mut first = true;
+        let mut push = |parts: &[&str]| {
+            if !std::mem::take(&mut first) {
+                out.push_str(self.line_ending);
+            }
+            parts.iter().for_each(|p| out.push_str(p));
+        };
+        for l in &self.header {
+            push(&[l]);
         }
-        out.push_str(&all.join(self.line_ending));
+        for s in &self.sections {
+            push(&["[", &s.name, "]"]);
+            for l in s.lines.iter().filter(|l| keep(&s.name, l)) {
+                push(&[l]);
+            }
+        }
         if self.trailing_newline {
             out.push_str(self.line_ending);
         }
@@ -123,7 +177,6 @@ impl Beatmap {
         self.section(name)
             .into_iter()
             .flat_map(|s| s.lines.iter())
-            .map(|l| l.as_str())
             .filter(|l| is_data_line(l))
     }
 
@@ -146,22 +199,33 @@ impl Beatmap {
     /// position et le style de la ligne existante.
     pub fn set(&mut self, section: &str, key: &str, value: &str) {
         if self.section(section).is_none() {
-            self.sections.push(Section { name: section.to_string(), lines: vec![String::new()] });
+            let mut lines = Lines::default();
+            lines.push("");
+            self.sections.push(Section { name: section.to_string(), lines });
         }
         let s = self.section_mut(section).unwrap();
-        for line in s.lines.iter_mut() {
-            if let Some((k, _)) = split_key_value(line) {
-                if k == key {
-                    let sep = if line[k.len()..].starts_with(": ") { ": " } else { ":" };
-                    *line = format!("{key}{sep}{value}");
-                    return;
-                }
+        let has_key = |l: &str| split_key_value(l).is_some_and(|(k, _)| k == key);
+        let existing = s.lines.iter().position(has_key);
+        // Sinon, insère après la dernière ligne non vide pour garder la ligne vide de fin.
+        let insert_at = s.lines.iter().enumerate().filter(|(_, l)| !l.trim().is_empty()).last().map_or(0, |(i, _)| i + 1);
+        let default_sep = if matches!(section, "Metadata" | "Difficulty") { ":" } else { ": " };
+
+        let mut lines = Lines::default();
+        for (i, line) in s.lines.iter().enumerate() {
+            if existing == Some(i) {
+                let sep = if line[key.len()..].starts_with(": ") { ": " } else { ":" };
+                lines.push(&format!("{key}{sep}{value}"));
+                continue;
             }
+            if existing.is_none() && insert_at == i {
+                lines.push(&format!("{key}{default_sep}{value}"));
+            }
+            lines.push(line);
         }
-        let sep = if matches!(section, "Metadata" | "Difficulty") { ":" } else { ": " };
-        // Insère après la dernière ligne non vide pour garder la ligne vide de fin.
-        let pos = s.lines.iter().rposition(|l| !l.trim().is_empty()).map_or(0, |p| p + 1);
-        s.lines.insert(pos, format!("{key}{sep}{value}"));
+        if existing.is_none() && insert_at == s.lines.iter().count() {
+            lines.push(&format!("{key}{default_sep}{value}"));
+        }
+        s.lines = lines;
     }
 
     // ---------- accès pratiques ----------
@@ -218,7 +282,7 @@ impl Beatmap {
     }
 
     pub fn bpm_info(&self) -> Option<BpmInfo> {
-        let last = self.hit_objects().iter().map(|h| h.end_time.unwrap_or(h.time)).fold(0.0, f64::max);
+        let last = self.data_lines("HitObjects").filter_map(HitObject::parse).map(|h| h.end_time.unwrap_or(h.time)).fold(0.0, f64::max);
         BpmInfo::compute(&self.timing_points(), last)
     }
 }
