@@ -2519,6 +2519,7 @@ dependencies = [
 name = "osu-trainer-memory"
 version = "0.1.0"
 dependencies = [
+ "memchr",
  "windows-sys 0.59.0",
 ]
 
