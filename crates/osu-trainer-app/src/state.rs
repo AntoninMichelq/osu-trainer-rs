@@ -2,6 +2,7 @@
 //! pour pouvoir tout tester.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use osu_trainer_core::{Beatmap, BpmInfo, DifficultyValues, EditSettings, StarRating};
 use serde::{Deserialize, Serialize};
@@ -144,7 +145,8 @@ impl Settings {
 #[derive(Debug, Clone)]
 pub struct LoadedMap {
     pub path: PathBuf,
-    pub beatmap: Beatmap,
+    /// Shared with the background threads, so that they don't copy the map.
+    pub beatmap: Arc<Beatmap>,
     pub bpm: Option<BpmInfo>,
     pub original_stars: Option<StarRating>,
     /// Background image, scaled down, as RGBA: (width, height, pixels).
@@ -159,14 +161,15 @@ impl LoadedMap {
         let background = beatmap
             .background_filename()
             .and_then(|name| load_thumbnail(&path.parent()?.join(name)));
-        Ok(Self { path, beatmap, bpm, original_stars, background })
+        Ok(Self { path, beatmap: Arc::new(beatmap), bpm, original_stars, background })
     }
 }
 
-/// Loads an image and shrinks it to a thumbnail (max 480 px wide).
+/// Loads an image and shrinks it to a thumbnail: 320 px wide, enough for the
+/// 160 points shown in the window on a 200 % display.
 fn load_thumbnail(path: &std::path::Path) -> Option<(usize, usize, Vec<u8>)> {
     let img = image::open(path).ok()?;
-    let img = if img.width() > 480 { img.resize(480, 480, image::imageops::FilterType::Triangle) } else { img };
+    let img = if img.width() > 320 { img.thumbnail(320, 640) } else { img };
     let rgba = img.to_rgba8();
     Some((rgba.width() as usize, rgba.height() as usize, rgba.into_raw()))
 }
@@ -302,7 +305,7 @@ mod tests {
             "osu file format v14\n\n[General]\nAudioFilename: a.mp3\n\n[Metadata]\nTitle:T\nArtist:A\nCreator:C\nVersion:V\n\n[Difficulty]\nHPDrainRate:5\nCircleSize:4\nOverallDifficulty:8\nApproachRate:{ar}\n\n[TimingPoints]\n0,{bpm_beat_length},4,2,1,60,1,0\n\n[HitObjects]\n256,192,1000,1,0,0:0:0:0:\n256,192,60000,1,0,0:0:0:0:\n"
         );
         let beatmap = Beatmap::parse(&text).unwrap();
-        LoadedMap { path: "x.osu".into(), bpm: beatmap.bpm_info(), original_stars: None, background: None, beatmap }
+        LoadedMap { path: "x.osu".into(), bpm: beatmap.bpm_info(), original_stars: None, background: None, beatmap: Arc::new(beatmap) }
     }
 
     #[test]

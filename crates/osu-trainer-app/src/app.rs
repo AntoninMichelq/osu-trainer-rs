@@ -6,12 +6,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use eframe::egui::{self, Color32, RichText, Ui};
-use osu_trainer_core::StarRating;
+use osu_trainer_core::{Beatmap, EditSettings, StarRating};
 
 use crate::fonts::LazyFonts;
 use crate::settings_file;
 use crate::state::{LoadedMap, Settings, Stat, TrainerState, MAX_RATE, MIN_RATE};
-use crate::workers::{spawn_generate, spawn_osu_watcher, GenerateResult, OsuEvent, StarWorker};
+use crate::workers::{spawn_generate, spawn_osu_watcher, GenerateResult, MapLoader, OsuEvent, StarWorker};
 
 const ACCENT: Color32 = Color32::from_rgb(222, 108, 56); // rouille, comme l'icône
 const LOCKED: Color32 = Color32::from_rgb(255, 196, 92);
@@ -28,7 +28,10 @@ pub struct TrainerApp {
     songs_override: Arc<Mutex<Option<PathBuf>>>,
     detected_songs: Option<PathBuf>,
     stars: StarWorker,
-    star_key: Option<String>,
+    loader: MapLoader,
+    /// Map et réglages pour lesquels `stars` et `can_generate` sont à jour.
+    computed_for: Option<(Arc<Beatmap>, EditSettings)>,
+    can_generate: bool,
     generating: Option<Receiver<GenerateResult>>,
     message: Option<(String, Color32)>,
     show_high_ar_popup: bool,
@@ -54,7 +57,9 @@ impl TrainerApp {
             songs_override,
             detected_songs: None,
             stars: StarWorker::new(),
-            star_key: None,
+            loader: MapLoader::new(),
+            computed_for: None,
+            can_generate: false,
             generating: None,
             message: None,
             show_high_ar_popup: false,
@@ -65,13 +70,13 @@ impl TrainerApp {
         };
         // Un .osu passé en argument (ou glissé sur l'exe) est ouvert directement.
         if let Some(p) = std::env::args_os().nth(1).map(PathBuf::from) {
-            app.load_map(p);
+            app.loader.request(p);
         }
         app
     }
 
-    fn load_map(&mut self, path: PathBuf) {
-        match LoadedMap::load(path.clone()) {
+    fn show_map(&mut self, path: PathBuf, loaded: anyhow::Result<LoadedMap>) {
+        match loaded {
             Ok(m) => {
                 let meta: String = ["Artist", "Title", "Version", "Creator"]
                     .iter()
@@ -79,7 +84,9 @@ impl TrainerApp {
                     .collect();
                 self.fonts.ensure(&self.ctx, &meta);
                 self.state.set_map(m);
-                self.message = None;
+                if self.generating.is_none() {
+                    self.message = None;
+                }
             }
             Err(e) => self.message = Some((format!("Cannot read {}: {e}", path.display()), ERR)),
         }
@@ -89,7 +96,7 @@ impl TrainerApp {
         // Fichier .osu glissé dans la fenêtre.
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
         if let Some(p) = dropped.into_iter().find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("osu"))) {
-            self.load_map(p);
+            self.loader.request(p);
         }
         while let Ok(ev) = self.osu_rx.try_recv() {
             match ev {
@@ -97,9 +104,10 @@ impl TrainerApp {
                 OsuEvent::SongsFolder(p) => self.detected_songs = Some(p),
                 OsuEvent::MapSelected(p) => {
                     // Pas de changement de map pendant une génération.
-                    if self.generating.is_none() && self.state.map.as_ref().map(|m| &m.path) != Some(&p) {
+                    let shown = self.loader.target().or(self.state.map.as_ref().map(|m| &m.path));
+                    if self.generating.is_none() && shown != Some(&p) {
                         if p.exists() {
-                            self.load_map(p);
+                            self.loader.request(p);
                         } else {
                             self.message = Some((
                                 format!("Beatmap not found: {}. Check your Songs folder.", p.display()),
@@ -111,17 +119,10 @@ impl TrainerApp {
             }
         }
 
-        // Étoiles : relance le calcul quand la map ou les réglages changent.
-        if let Some(map) = &self.state.map {
-            let settings = self.state.edit_settings();
-            let key = format!("{}|{settings:?}", map.path.display());
-            if self.star_key.as_ref() != Some(&key) {
-                self.star_key = Some(key);
-                self.stars.request(&map.beatmap, &settings);
-            }
-        }
         let c = ctx.clone();
-        self.stars.poll(move || c.request_repaint());
+        if let Some((path, loaded)) = self.loader.poll(move || c.request_repaint()) {
+            self.show_map(path, loaded);
+        }
 
         if let Some(rx) = &self.generating {
             if let Ok(res) = rx.try_recv() {
@@ -136,12 +137,42 @@ impl TrainerApp {
                 });
             }
         }
+    }
 
-        // Sauvegarde des réglages quand ils changent.
+    /// À appeler après le dessin : répercute ce que l'utilisateur vient de changer.
+    fn apply_changes(&mut self, ctx: &egui::Context) {
+        // Étoiles : relance le calcul quand la map ou les réglages changent.
+        if let Some(map) = &self.state.map {
+            // Le pitch ne change pas les étoiles.
+            let settings = EditSettings { change_pitch: false, ..self.state.edit_settings() };
+            let same = self.computed_for.as_ref().is_some_and(|(m, s)| Arc::ptr_eq(m, &map.beatmap) && *s == settings);
+            if !same {
+                self.can_generate = self.state.can_generate();
+                if self.can_generate {
+                    self.stars.request(&map.beatmap, &settings);
+                } else {
+                    self.stars.set_known(map.original_stars);
+                }
+                self.computed_for = Some((map.beatmap.clone(), settings));
+                // Le haut de la fenêtre a été dessiné avec les anciennes valeurs.
+                ctx.request_repaint();
+            }
+        }
+        let c = ctx.clone();
+        self.stars.poll(move || c.request_repaint());
+
+        // Pas d'écriture sur le disque à chaque image pendant qu'on glisse un curseur.
+        if !ctx.input(|i| i.pointer.any_down()) {
+            self.save_settings();
+        }
+    }
+
+    fn save_settings(&mut self) {
         if self.state.settings != self.saved {
             self.saved = self.state.settings.clone();
             if let Err(e) = settings_file::save(&self.saved) {
                 self.message = Some((format!("Settings not saved: {e}"), ERR));
+                self.ctx.request_repaint();
             }
         }
     }
@@ -363,7 +394,7 @@ impl TrainerApp {
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             let busy = self.generating.is_some();
-            let can = self.state.can_generate() && !busy;
+            let can = self.can_generate && !busy;
             let label = if busy { "Working..." } else { "Create map" };
             let btn = egui::Button::new(RichText::new(label).size(17.0).strong().color(Color32::WHITE))
                 .fill(if can { ACCENT } else { Color32::from_gray(70) })
@@ -372,7 +403,7 @@ impl TrainerApp {
                 self.generate(ctx);
             }
             if busy {
-                ui.spinner();
+                slow_spinner(ui);
             }
             if ui.add_sized([110.0, 40.0], egui::Button::new("Reset")).clicked() {
                 self.state.reset();
@@ -399,7 +430,8 @@ impl TrainerApp {
                     dialog = dialog.set_directory(dir);
                 }
                 if let Some(p) = dialog.pick_file() {
-                    self.load_map(p);
+                    self.loader.request(p);
+                    self.ctx.request_repaint();
                 }
             }
             if ui.button("Songs folder...").clicked() {
@@ -450,7 +482,13 @@ impl eframe::App for TrainerApp {
                     }
                 });
         }
-        ctx.request_repaint_after(Duration::from_millis(500));
+        // Pas de redessin périodique : egui redessine quand l'utilisateur agit, et
+        // les tâches de fond réveillent la fenêtre quand elles ont du nouveau.
+        self.apply_changes(ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_settings();
     }
 }
 
@@ -487,6 +525,20 @@ pub fn star_color(stars: f64) -> Color32 {
     }
     let c = stops[7].1;
     Color32::from_rgb(c[0], c[1], c[2])
+}
+
+/// Indicateur d'attente à 8 images par seconde. Celui d'egui redessine toute la
+/// fenêtre à la fréquence de l'écran, pendant que la conversion a besoin du CPU.
+fn slow_spinner(ui: &mut Ui) {
+    const DOTS: usize = 8;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
+    let step = (ui.input(|i| i.time) * DOTS as f64) as usize % DOTS;
+    for i in 0..DOTS {
+        let age = (step + DOTS - i) % DOTS;
+        let dir = egui::Vec2::angled(std::f32::consts::TAU * i as f32 / DOTS as f32);
+        ui.painter().circle_filled(rect.center() + dir * 7.5, 1.8, ACCENT.gamma_multiply(1.0 - age as f32 * 0.11));
+    }
+    ui.ctx().request_repaint_after(Duration::from_millis(1000 / DOTS as u64));
 }
 
 /// Petit cadenas dessiné à la main (ouvert ou fermé), cliquable.

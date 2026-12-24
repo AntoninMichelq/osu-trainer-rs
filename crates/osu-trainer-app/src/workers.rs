@@ -9,6 +9,8 @@ use std::thread;
 use osu_trainer_audio::{convert_file, ConvertOptions, Mp3Quality};
 use osu_trainer_core::{Beatmap, EditSettings, StarRating};
 
+use crate::state::LoadedMap;
+
 // ------------------------------------------------------------------ osu!
 
 /// Ce que le suivi d'osu! envoie à la fenêtre.
@@ -37,7 +39,7 @@ fn watch_loop(tx: Sender<OsuEvent>, _songs: Arc<Mutex<Option<PathBuf>>>, wake: i
 
 #[cfg(windows)]
 fn watch_loop(tx: Sender<OsuEvent>, songs_override: Arc<Mutex<Option<PathBuf>>>, wake: impl Fn()) {
-    use osu_trainer_memory::{find_osu_process, find_songs_folder, OsuReader, ProcessMemory, WindowsProcess};
+    use osu_trainer_memory::{find_osu_process, find_songs_folder, GameStatus, OsuReader, ProcessMemory, WindowsProcess};
     use std::time::Duration;
 
     let send = |e: OsuEvent| {
@@ -86,7 +88,8 @@ fn watch_loop(tx: Sender<OsuEvent>, songs_override: Arc<Mutex<Option<PathBuf>>>,
                 }
             }
         }
-        let mut delay = Duration::from_millis(1000);
+        // osu! fermé : le chercher parcourt tous les processus, inutile d'insister.
+        let mut delay = Duration::from_millis(2500);
         if let Some((r, detected_songs)) = reader.as_mut() {
             if !r.is_ready() {
                 if !status("osu! found, scanning memory...", &mut last_status) {
@@ -97,8 +100,10 @@ fn watch_loop(tx: Sender<OsuEvent>, songs_override: Arc<Mutex<Option<PathBuf>>>,
                 }
             }
             if r.is_ready() {
-                delay = Duration::from_millis(250);
-                let label = r.status().map(|s| s.label()).unwrap_or_else(|| "connected".into());
+                let game = r.status();
+                // En jeu, la map ne peut pas changer : on laisse le CPU à osu!.
+                delay = Duration::from_millis(if game == Some(GameStatus::Playing) { 1000 } else { 250 });
+                let label = game.map(|s| s.label()).unwrap_or_else(|| "connected".into());
                 if !status(&format!("osu! : {label}"), &mut last_status) {
                     return;
                 }
@@ -118,6 +123,60 @@ fn watch_loop(tx: Sender<OsuEvent>, songs_override: Arc<Mutex<Option<PathBuf>>>,
     }
 }
 
+// ------------------------------------------------------------------ chargement
+
+/// Charge les maps (lecture, étoiles, image de fond) sans bloquer la fenêtre.
+/// Une seule à la fois : en défilant vite dans osu!, seule la dernière map
+/// sélectionnée est chargée ensuite, les intermédiaires sont sautées.
+pub struct MapLoader {
+    loading: Option<PathBuf>,
+    pending: Option<PathBuf>,
+    tx: Sender<anyhow::Result<LoadedMap>>,
+    rx: Receiver<anyhow::Result<LoadedMap>>,
+}
+
+impl MapLoader {
+    pub fn new() -> Self {
+        let (tx, rx) = channel();
+        Self { loading: None, pending: None, tx, rx }
+    }
+
+    /// La map qui sera affichée une fois les chargements finis, s'il y en a.
+    pub fn target(&self) -> Option<&PathBuf> {
+        self.pending.as_ref().or(self.loading.as_ref())
+    }
+
+    pub fn request(&mut self, path: PathBuf) {
+        self.pending = Some(path);
+    }
+
+    /// À appeler à chaque image : renvoie la map chargée et lance la demande en attente.
+    pub fn poll(&mut self, wake: impl Fn() + Send + 'static) -> Option<(PathBuf, anyhow::Result<LoadedMap>)> {
+        let mut done = None;
+        if let Ok(res) = self.rx.try_recv() {
+            let path = self.loading.take()?;
+            // Une map plus récente attend : ce résultat est déjà dépassé.
+            if self.pending.is_none() {
+                done = Some((path, res));
+            }
+        }
+        if self.loading.is_none() {
+            if let Some(path) = self.pending.take() {
+                self.loading = Some(path.clone());
+                let tx = self.tx.clone();
+                thread::spawn(move || {
+                    // Un fichier corrompu ne doit pas bloquer les chargements suivants.
+                    let res = std::panic::catch_unwind(|| LoadedMap::load(path))
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("unexpected error while loading the map")));
+                    let _ = tx.send(res);
+                    wake();
+                });
+            }
+        }
+        done
+    }
+}
+
 // ------------------------------------------------------------------ étoiles
 
 /// Calcule les étoiles de la map modifiée sans bloquer la fenêtre.
@@ -125,7 +184,7 @@ fn watch_loop(tx: Sender<OsuEvent>, songs_override: Arc<Mutex<Option<PathBuf>>>,
 /// seule la dernière demande est recalculée ensuite.
 pub struct StarWorker {
     busy: bool,
-    pending: Option<(u64, Beatmap, EditSettings)>,
+    pending: Option<(u64, Arc<Beatmap>, EditSettings)>,
     tx: Sender<(u64, Option<StarRating>)>,
     rx: Receiver<(u64, Option<StarRating>)>,
     next_id: u64,
@@ -140,11 +199,20 @@ impl StarWorker {
         Self { busy: false, pending: None, tx, rx, next_id: 0, latest_id: 0, result: None, calculating: false }
     }
 
-    pub fn request(&mut self, map: &Beatmap, settings: &EditSettings) {
+    pub fn request(&mut self, map: &Arc<Beatmap>, settings: &EditSettings) {
         self.next_id += 1;
         self.latest_id = self.next_id;
         self.calculating = true;
         self.pending = Some((self.next_id, map.clone(), settings.clone()));
+    }
+
+    /// Étoiles déjà connues (map non modifiée) : rien à calculer.
+    pub fn set_known(&mut self, result: Option<StarRating>) {
+        self.next_id += 1;
+        self.latest_id = self.next_id;
+        self.calculating = false;
+        self.pending = None;
+        self.result = result;
     }
 
     /// À appeler à chaque image : récupère les résultats et lance la demande en attente.
@@ -181,7 +249,7 @@ pub enum GenerateResult {
 /// Crée le .osu et l'audio dans le dossier de la map.
 pub fn spawn_generate(
     map_path: PathBuf,
-    beatmap: Beatmap,
+    beatmap: Arc<Beatmap>,
     settings: EditSettings,
     hq: bool,
     wake: impl Fn() + Send + 'static,
@@ -217,4 +285,62 @@ fn generate(map_path: &Path, beatmap: &Beatmap, settings: &EditSettings, hq: boo
     let osu_file = dir.join(&out.osu_filename);
     out.beatmap.write_to(&osu_file).with_context(|| format!("writing {}", osu_file.display()))?;
     Ok(GenerateResult::Done { osu_file, requires_dt: out.requires_dt })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../osu-trainer-core/tests/fixtures/test_insane.osu");
+
+    fn wait(loader: &mut MapLoader) -> (PathBuf, anyhow::Result<LoadedMap>) {
+        let start = Instant::now();
+        loop {
+            if let Some(r) = loader.poll(|| {}) {
+                return r;
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "chargement trop long");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn seule_la_derniere_map_est_affichee() {
+        let mut loader = MapLoader::new();
+        loader.request("absent-1.osu".into());
+        assert!(loader.poll(|| {}).is_none());
+        loader.request("absent-2.osu".into());
+        loader.request(FIXTURE.into());
+        assert_eq!(loader.target(), Some(&PathBuf::from(FIXTURE)));
+        let (path, res) = wait(&mut loader);
+        assert_eq!(path, PathBuf::from(FIXTURE));
+        assert!(res.is_ok());
+        assert_eq!(loader.target(), None);
+    }
+
+    #[test]
+    fn une_erreur_ne_bloque_pas_la_suite() {
+        let mut loader = MapLoader::new();
+        loader.request("absent.osu".into());
+        assert!(wait(&mut loader).1.is_err());
+        loader.request(FIXTURE.into());
+        assert!(wait(&mut loader).1.is_ok());
+    }
+
+    #[test]
+    fn etoiles_connues_annulent_le_calcul_en_cours() {
+        let map = LoadedMap::load(FIXTURE.into()).unwrap();
+        let mut stars = StarWorker::new();
+        stars.request(&map.beatmap, &EditSettings { rate: 1.5, ..Default::default() });
+        let (tx, rx) = channel();
+        stars.poll(move || {
+            let _ = tx.send(());
+        });
+        stars.set_known(map.original_stars);
+        rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        stars.poll(|| {});
+        assert_eq!(stars.result, map.original_stars);
+        assert!(!stars.calculating);
+    }
 }

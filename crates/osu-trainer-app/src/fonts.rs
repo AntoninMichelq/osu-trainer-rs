@@ -2,6 +2,8 @@
 //!
 //! The Windows CJK fonts weigh 5 to 20 MB each, and most maps only show
 //! romanised metadata, so loading them up front would waste a lot of RAM.
+//! When one is needed it is memory-mapped: only the parts holding the glyphs we
+//! draw are read, and Windows can share or drop those pages at any time.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -43,10 +45,20 @@ pub fn scripts_in(text: &str) -> HashSet<Script> {
         .collect()
 }
 
+/// Maps a font file for the rest of the program's life. egui borrows `'static`
+/// data as is, whereas it makes a second copy of data it owns.
+fn map_file(path: &str) -> Option<&'static [u8]> {
+    let file = std::fs::File::open(path).ok()?;
+    // SAFETY: read-only mapping of an installed system font. Windows refuses to
+    // truncate a mapped file, and nothing rewrites fonts in place elsewhere.
+    let map = unsafe { memmap2::Mmap::map(&file) }.ok()?;
+    Some(Box::leak(Box::new(map)))
+}
+
 #[derive(Default)]
 pub struct LazyFonts {
     scripts: HashSet<Script>,
-    /// Loaded font files, shared with egui (no second copy in memory).
+    /// Loaded font files, shared with egui.
     files: Vec<(&'static str, Arc<egui::FontData>)>,
 }
 
@@ -62,8 +74,8 @@ impl LazyFonts {
                 if self.files.iter().any(|(p, _)| p == path) {
                     break; // already loaded for another script
                 }
-                if let Ok(bytes) = std::fs::read(path) {
-                    self.files.push((path, Arc::new(egui::FontData::from_owned(bytes))));
+                if let Some(bytes) = map_file(path) {
+                    self.files.push((path, Arc::new(egui::FontData::from_static(bytes))));
                     changed = true;
                     break;
                 }
