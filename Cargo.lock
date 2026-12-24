@@ -2476,6 +2476,7 @@ dependencies = [
  "dirs",
  "eframe",
  "image",
+ "memmap2",
  "osu-trainer-audio",
  "osu-trainer-core",
  "osu-trainer-memory",
