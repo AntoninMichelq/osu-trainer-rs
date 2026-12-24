@@ -15,13 +15,13 @@ pub struct TimingPoint {
 
 impl TimingPoint {
     pub fn parse(line: &str) -> Option<Self> {
-        let f: Vec<&str> = line.split(',').map(str::trim).collect();
-        let time = f.first()?.parse().ok()?;
-        let beat_length: f64 = f.get(1)?.parse().ok()?;
+        let mut f = line.split(',').map(str::trim);
+        let time = f.next()?.parse().ok()?;
+        let beat_length: f64 = f.next()?.parse().ok()?;
         // Le champ `uninherited` (7e) est absent dans les vieux formats : on se
         // base alors sur le signe de beatLength.
-        let uninherited = match f.get(6) {
-            Some(v) => *v != "0",
+        let uninherited = match f.nth(4) {
+            Some(v) => v != "0",
             None => beat_length > 0.0,
         };
         Some(Self { time, beat_length, uninherited })
@@ -104,13 +104,13 @@ pub struct HitObject {
 
 impl HitObject {
     pub fn parse(line: &str) -> Option<Self> {
-        let f: Vec<&str> = line.split(',').map(str::trim).collect();
-        let time = f.get(2)?.parse().ok()?;
-        let ty: u32 = f.get(3)?.parse().ok()?;
+        let mut f = line.split(',').map(str::trim).skip(2);
+        let time = f.next()?.parse().ok()?;
+        let ty: u32 = f.next()?.parse().ok()?;
         let (kind, end_time) = if ty & TYPE_SPINNER != 0 {
-            (HitObjectKind::Spinner, f.get(5).and_then(|v| v.parse().ok()))
+            (HitObjectKind::Spinner, f.nth(1).and_then(|v| v.parse().ok()))
         } else if ty & TYPE_HOLD != 0 {
-            let end = f.get(5).and_then(|v| v.split(':').next()).and_then(|v| v.parse().ok());
+            let end = f.nth(1).and_then(|v| v.split(':').next()).and_then(|v| v.parse().ok());
             (HitObjectKind::Hold, end)
         } else if ty & TYPE_SLIDER != 0 {
             (HitObjectKind::Slider, None)
@@ -148,60 +148,48 @@ pub fn scale_hit_object_line(line: &str, rate: f64) -> String {
 
 // ---------------------------------------------------------------- events / storyboard
 
-/// Divise les temps d'une ligne de `[Events]` (pauses, vidéo, storyboard) par `rate`.
-pub fn scale_event_line(line: &str, rate: f64) -> String {
+/// Divise les temps d'une ligne de `[Events]` (pauses, vidéo, storyboard) par `rate`,
+/// et ajoute le résultat à `out`. Un storyboard peut avoir des centaines de milliers
+/// de lignes, donc on évite toute allocation par champ.
+pub fn scale_event_line(line: &str, rate: f64, out: &mut String) {
     if !crate::beatmap::is_data_line(line) {
-        return line.to_string();
+        out.push_str(line);
+        return;
     }
-    let indent_len = line.len() - line.trim_start_matches([' ', '_']).len();
-    let (indent, body) = line.split_at(indent_len);
-    let mut f: Vec<String> = body.split(',').map(str::to_string).collect();
-    let scale = |s: &mut String| {
-        if let Ok(v) = s.trim().parse::<f64>() {
-            *s = format::time(v / rate);
-        }
+    let body = line.trim_start_matches([' ', '_']);
+    let indented = body.len() < line.len();
+    let kind = body.split(',').next().unwrap_or("").trim();
+    // Champs qui contiennent un temps (premier, nombre).
+    let (first, count) = match (indented, kind) {
+        // Pause : 2,début,fin
+        (false, "2" | "Break") => (1, 2),
+        // Vidéo : 1,décalage,"fichier" ; Sample : Sample,temps,calque,"fichier",volume
+        (false, "1" | "Video" | "Sample" | "5") => (1, 1),
+        // Animation : délai entre images (7e champ)
+        (false, "Animation" | "6") => (7, 1),
+        (false, _) => (0, 0),
+        // Commande de storyboard : L,début,répétitions
+        (true, "L") => (1, 1),
+        // T,déclencheur,début,fin ; sinon X,easing,début,fin,...
+        (true, _) => (2, 2),
     };
-
-    if indent.is_empty() {
-        match f[0].trim() {
-            // Pause : 2,début,fin
-            "2" | "Break" => {
-                f.iter_mut().skip(1).take(2).for_each(scale);
-            }
-            // Vidéo : 1,décalage,"fichier" ; Sample : Sample,temps,calque,"fichier",volume
-            "1" | "Video" | "Sample" | "5" => {
-                if let Some(s) = f.get_mut(1) {
-                    scale(s);
-                }
-            }
-            // Animation : délai entre images (7e champ)
-            "Animation" | "6" => {
-                if let Some(s) = f.get_mut(7) {
-                    if let Ok(v) = s.trim().parse::<f64>() {
-                        *s = format::float(v / rate);
-                    }
-                }
-            }
-            _ => {}
+    if count == 0 {
+        out.push_str(line);
+        return;
+    }
+    let is_delay = first == 7;
+    out.push_str(&line[..line.len() - body.len()]);
+    for (i, field) in body.split(',').enumerate() {
+        if i > 0 {
+            out.push(',');
         }
-    } else {
-        // Commande de storyboard : T,déclencheur,début,fin ; L,début,répétitions ;
-        // sinon X,easing,début,fin,...
-        match f[0].trim() {
-            "L" => {
-                if let Some(s) = f.get_mut(1) {
-                    scale(s);
-                }
-            }
-            "T" => {
-                f.iter_mut().skip(2).take(2).for_each(scale);
-            }
-            _ => {
-                f.iter_mut().skip(2).take(2).for_each(scale);
-            }
+        let time = (first..first + count).contains(&i).then(|| field.trim().parse::<f64>().ok()).flatten();
+        match time {
+            Some(v) if is_delay => out.push_str(&format::float(v / rate)),
+            Some(v) => out.push_str(&format::time(v / rate)),
+            None => out.push_str(field),
         }
     }
-    format!("{indent}{}", f.join(","))
 }
 
 #[cfg(test)]
@@ -227,6 +215,13 @@ mod tests {
 
     #[test]
     fn event_scaling() {
+        let scale_event_line = |l: &str, rate: f64| {
+            let mut out = String::new();
+            scale_event_line(l, rate, &mut out);
+            out
+        };
+        assert_eq!(scale_event_line("Animation,Fail,Centre,\"a.png\",1,2,4,25,LoopOnce", 2.0), "Animation,Fail,Centre,\"a.png\",1,2,4,12.5,LoopOnce");
+        assert_eq!(scale_event_line(" T,HitSound,1000,2000", 2.0), " T,HitSound,500,1000");
         assert_eq!(scale_event_line("2,10000,20000", 2.0), "2,5000,10000");
         assert_eq!(scale_event_line("0,0,\"bg.jpg\",0,0", 2.0), "0,0,\"bg.jpg\",0,0");
         assert_eq!(scale_event_line("Video,-200,\"v.mp4\"", 2.0), "Video,-100,\"v.mp4\"");

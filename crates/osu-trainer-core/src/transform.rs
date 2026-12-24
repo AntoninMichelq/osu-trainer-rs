@@ -104,7 +104,7 @@ impl EditSettings {
             || differs(v.cs, map.cs())
             || differs(v.ar, map.ar())
             || differs(v.od, map.od())
-            || (self.no_spinners && map.hit_objects().iter().any(|h| h.kind == HitObjectKind::Spinner))
+            || (self.no_spinners && map.data_lines("HitObjects").filter_map(HitObject::parse).any(|h| h.kind == HitObjectKind::Spinner))
     }
 
     /// Construit la nouvelle difficulté.
@@ -132,9 +132,9 @@ impl EditSettings {
         // --- temps
         let mut new_audio_filename = None;
         if file_rate_changed {
-            map_lines(&mut map, "TimingPoints", |l| scale_timing_line(l, rate));
-            map_lines(&mut map, "HitObjects", |l| scale_hit_object_line(l, rate));
-            map_lines(&mut map, "Events", |l| scale_event_line(l, rate));
+            map_lines(&mut map, "TimingPoints", |l, out| out.push_str(&scale_timing_line(l, rate)));
+            map_lines(&mut map, "HitObjects", |l, out| out.push_str(&scale_hit_object_line(l, rate)));
+            map_lines(&mut map, "Events", |l, out| scale_event_line(l, rate, out));
 
             if let Some(t) = original.get_f64("General", "PreviewTime").filter(|t| *t >= 0.0) {
                 map.set("General", "PreviewTime", &format::time(t / rate));
@@ -227,10 +227,8 @@ impl EditSettings {
     }
 }
 
-fn map_lines(map: &mut Beatmap, section: &str, f: impl Fn(&str) -> String) {
+fn map_lines(map: &mut Beatmap, section: &str, f: impl FnMut(&str, &mut String)) {
     if let Some(s) = map.section_mut(section) {
-        for l in s.lines.iter_mut() {
-            *l = f(l);
-        }
+        s.lines.rewrite(f);
     }
 }

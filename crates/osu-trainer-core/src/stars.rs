@@ -27,8 +27,7 @@ impl StarRating {
     /// Calcule les étoiles d'une map, éventuellement jouée en DT.
     /// `None` si la map est illisible ou jugée suspecte (maps « troll » énormes).
     pub fn of(map: &Beatmap, with_dt: bool) -> Option<Self> {
-        let bytes = map.to_osu_string().into_bytes();
-        let rmap = rosu_pp::Beatmap::from_bytes(&bytes).ok()?;
+        let rmap = rosu_pp::Beatmap::from_bytes(map.to_text_without_storyboard().as_bytes()).ok()?;
         let mods = if with_dt { MOD_DT } else { 0 };
         let diff = rosu_pp::Difficulty::new().mods(mods).lazer(false).checked_calculate(&rmap).ok()?;
         let (aim, speed) = match &diff {
